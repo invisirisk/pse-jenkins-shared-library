@@ -26,16 +26,21 @@ private void exportVBEnvironmentVariables() {
     echo "Exporting VB Environment Variables..."
     
     // Validate VB API environment variables
-    if (!env.VB_API_URL || !env.VB_API_KEY) {
-        error "Missing required variables: VB_API_URL or VB_API_KEY"
+    def apiUrl = env.VB_API_URL ?: env.API_URL
+    def apiKey = env.VB_API_KEY ?: env.IR_TOKEN
+    if (!apiUrl || !apiKey) {
+        error "Missing required variables: VB_API_URL or API_URL, and VB_API_KEY or IR_TOKEN"
     }
+    env.VB_API_URL = apiUrl.endsWith('/') ? apiUrl : "${apiUrl}/"
+    env.VB_API_KEY = apiKey
     
     def api_url = "${env.VB_API_URL}utilityapi/v1/registry?api_key=${env.VB_API_KEY}"
     
     def response = httpRequest(
         url: api_url,
         wrapAsMultipart: false,
-        validResponseCodes: '200'
+        validResponseCodes: '200',
+        quiet: true
     )
     
     def json = new JsonSlurper().parseText(response.content)
@@ -61,28 +66,57 @@ private void exportVBEnvironmentVariables() {
 private void createSBOMScan() {
     echo "Creating SBOM Scan..."
     
-    def requestBodyJson = [api_key: env.VB_API_KEY]
-    def requestBody = JsonOutput.toJson(requestBodyJson)
-    def requestHeader = '"Content-Type: application/json"'
+    def response = httpRequest(
+        url: "${env.VB_API_URL}utilityapi/v1/scan",
+        httpMode: 'POST',
+        contentType: 'APPLICATION_JSON',
+        requestBody: JsonOutput.toJson(scanRequest()),
+        validResponseCodes: '100:599',
+        quiet: true
+    )
     
-    def response = sh(
-        script: """
-            curl --location '${env.VB_API_URL}utilityapi/v1/scan' \
-            -d '${requestBody}' \
-            --header ${requestHeader} \
-            2>/dev/null
-        """,
-        returnStdout: true
-    ).trim()
+    def jsonResponse = parseJson(response.content)
     
-    def jsonResponse = new JsonSlurper().parseText(response)
-    
-    if (!jsonResponse.data?.scan_id) {
-        error "Failed to get scan_id from API response"
+    if (response.status < 200 || response.status > 299 || !jsonResponse.data?.scan_id) {
+        def reason = jsonResponse.detail ?: jsonResponse.message ?: 'no scan_id in the API response'
+        error "Failed to create scan (HTTP ${response.status}): ${reason}"
     }
     
     env.SCAN_ID = jsonResponse.data.scan_id
     echo "Successfully created SBOM scan with ID: ${env.SCAN_ID}"
+}
+
+private Map scanRequest() {
+    def runId = env.BUILD_TAG ?: env.BUILD_NUMBER
+    def request = [
+        api_key: env.VB_API_KEY,
+        provider: 'jenkins',
+        run_id: runId,
+        external_run_id: runId,
+        workflow_name: env.JOB_NAME,
+        run_url: env.BUILD_URL,
+        provider_url: env.JENKINS_URL,
+        repository_name: env.JOB_NAME,
+        scm_origin: env.GIT_URL,
+        scm_branch: env.BRANCH_NAME ?: env.GIT_BRANCH,
+        scm_commit: env.GIT_COMMIT,
+        external_job_id: env.JOB_NAME,
+        job_name: env.JOB_NAME,
+        job_url: env.BUILD_URL
+    ]
+    return request.findAll { it.value }
+}
+
+private Map parseJson(String content) {
+    if (!content) {
+        return [:]
+    }
+    try {
+        def parsed = new JsonSlurper().parseText(content)
+        return parsed instanceof Map ? parsed : [:]
+    } catch (Exception e) {
+        return [:]
+    }
 }
 
 private void pullVBImage() {
